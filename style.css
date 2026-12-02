@@ -1174,6 +1174,7 @@ tr.rc-ret > td   { background: rgba(239,68,68,.05); }
 @media screen {
 .sync-chip.local { color: var(--accent); }
 }
+
 /* ناوی خاوەن لە ژێر ناوی مارکێت (لۆگین) */
 #loginGate .gate-owner {
     display: inline-flex; align-items: center; gap: 8px; margin: -4px 0 18px;
@@ -1181,6 +1182,7 @@ tr.rc-ret > td   { background: rgba(239,68,68,.05); }
     background: rgba(255,255,255,.1); border: 1px solid rgba(255,255,255,.2); backdrop-filter: blur(6px);
 }
 #loginGate .gate-owner::before { content: '👤'; }
+
 /* لۆگۆی عەرەبانە بێ چوارچێوە: گەورەتر */
 #loginGate .gate-hero-logo { width: 200px; height: 200px; margin-bottom: 4px; filter: drop-shadow(0 18px 26px rgba(0,0,0,.45)); }
 @media (max-width: 860px) { #loginGate .gate-hero-logo { width: 130px; height: 130px; } }
