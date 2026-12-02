@@ -359,8 +359,16 @@ async function openScanner(btnElem, targetId = null) {
         try { html5QrCode.clear(); } catch (e) {}
         html5QrCode = null;
     }
+    // تەنها جۆرە بارکۆدەکانی کاڵا (ITF/Codabar/RSS زۆرجار ژمارەی هەڵە دەخوێننەوە، بۆیە لابراون)
+    let formats;
     try {
-        html5QrCode = new Html5Qrcode("reader", { verbose: false, experimentalFeatures: { useBarCodeDetectorIfSupported: true } });
+        const F = window.Html5QrcodeSupportedFormats;
+        if (F) formats = [F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E, F.CODE_128, F.CODE_39, F.CODE_93, F.QR_CODE].filter(v => v !== undefined);
+    } catch (e) { formats = undefined; }
+    try {
+        const cfg = { verbose: false, experimentalFeatures: { useBarCodeDetectorIfSupported: true } };
+        if (formats && formats.length) cfg.formatsToSupport = formats;
+        html5QrCode = new Html5Qrcode("reader", cfg);
     } catch (e) {
         html5QrCode = new Html5Qrcode("reader");
     }
@@ -370,18 +378,38 @@ async function openScanner(btnElem, targetId = null) {
     const bw = Math.max(150, Math.min(rw - 20, 300));
     const scanCfg = { fps: 10, qrbox: { width: bw, height: Math.round(bw * 0.55) } };
 
-    const onScan = (decodedText) => {
+    // بۆ دڵنیایی: بارکۆدی هێڵی دەبێت دوو جار بە یەک شێوە بخوێندرێتەوە، و ژمارەی کۆنترۆڵی دروست بێت
+    let lastRead = '', sameCount = 0;
+    const onScan = (decodedText, decodedResult) => {
         if (handled) return;
+        const text = normCode(decodedText);
+        if (!text) return;
+        let fmt = '';
+        try { fmt = String(decodedResult && decodedResult.result && decodedResult.result.format && decodedResult.result.format.formatName || '').toUpperCase(); } catch (e) { }
+        const isQr = fmt.indexOf('QR') !== -1;
+        const checkable = fmt.indexOf('EAN') !== -1 || fmt.indexOf('UPC_A') !== -1 || (!fmt && /^\d{13}$/.test(text));
+        if (checkable && !gtinValid(text)) return; // خوێندنەوەی هەڵە، بەردەوام بە لە سکان
+        if (!isQr) {
+            sameCount = text === lastRead ? sameCount + 1 : 1;
+            lastRead = text;
+            if (sameCount < 2) return;
+        }
         handled = true;
+        try { if (navigator.vibrate) navigator.vibrate(60); } catch (e) { }
+        try { playSaleBeep(); } catch (e) { }
         const target = currentScannerTarget;
         closeScanner();
         if (!target) return;
-        target.value = decodedText;
+        target.value = text;
         target.dispatchEvent(new Event('input', { bubbles: true }));
         setTimeout(() => {
             if (targetId === 'empInvCode') searchAddInventory(target);
             else if (targetId === 'offerSearchCode') searchForOffer(target);
-            else if (target.classList && target.classList.contains('item-code-input')) handleItemChange(target);
+            else if (targetId === 'invCode') autoFillInventory(target.value);
+            else if (target.classList && target.classList.contains('item-code-input')) {
+                if (target.getAttribute('data-item-name')) handleItemChange(target);
+                else if (target.closest('#itemsBodySales')) notifyCodeNotFound(target);
+            }
         }, 300);
     };
 
@@ -450,7 +478,51 @@ function deleteExpense(idx) {
 }
 
 // --- مەخزەن و کاڵاکان ---
-function getInventory() { return JSON.parse(localStorage.getItem('khalkhalanInventory')) || {}; }
+// هەموو کاڵایەک بەهای سەلامەتی هەبێت، بۆ ئەوەی یەک کاڵای تێکچوو گەڕانی هەموو کاڵاکان تێک نەدات
+function getInventory() {
+    let inv;
+    try { inv = JSON.parse(localStorage.getItem('khalkhalanInventory')) || {}; } catch (e) { inv = {}; }
+    if (typeof inv !== 'object' || Array.isArray(inv)) inv = {};
+    Object.keys(inv).forEach(k => {
+        const it = inv[k];
+        if (!it || typeof it !== 'object') { delete inv[k]; return; }
+        it.name = String(it.name == null || it.name === '' ? k : it.name);
+        it.buyPrice = +it.buyPrice || 0;
+        it.sellPrice = +it.sellPrice || 0;
+        it.discount = +it.discount || 0;
+        if (it.qty == null || isNaN(+it.qty)) delete it.qty; else it.qty = +it.qty;
+        if (it.packCode == null) it.packCode = '';
+    });
+    return inv;
+}
+
+/* ---------- بارکۆد: یەکخستنی شێوەی کۆد ----------
+   ژمارەی کوردی/عەرەبی (٠-٩ و ۰-۹) دەبێتە ئینگلیزی، پیتی نەبینراو (RTL marks) و بۆشایی لادەبرێن.
+   UPC-A (١٢ ژمارە) و هەمان کۆد بە EAN-13 (بە سفرێک لە پێشەوە) وەک یەک دادەنرێن. */
+function normCode(s) {
+    return String(s == null ? '' : s)
+        .replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d))
+        .replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d))
+        .replace(/[​-‏‪-‮⁦-⁩﻿ \s]/g, '');
+}
+function codeKey(s) { const c = normCode(s).toLowerCase(); return /^\d{12}$/.test(c) ? '0' + c : c; }
+function findInvKey(inv, raw) {
+    const k = codeKey(raw); if (!k) return null;
+    if (inv[raw]) return raw;
+    return Object.keys(inv).find(c => codeKey(c) === k) || null;
+}
+function findPackKey(inv, raw) {
+    const k = codeKey(raw); if (!k) return null;
+    return Object.keys(inv).find(c => inv[c].packCode && codeKey(inv[c].packCode) === k) || null;
+}
+// پشکنینی ژمارەی کۆنترۆڵی بارکۆدی EAN-8 / UPC-A / EAN-13 / GTIN-14
+function gtinValid(s) {
+    if (!/^(\d{8}|\d{12,14})$/.test(s)) return true;
+    const d = s.split('').map(Number), check = d.pop();
+    let sum = 0;
+    d.reverse().forEach((n, i) => { sum += n * (i % 2 === 0 ? 3 : 1); });
+    return (10 - sum % 10) % 10 === check;
+}
 function saveInventory(data) { localStorage.setItem('khalkhalanInventory', JSON.stringify(data)); renderInventoryTable(); checkLowStock(); }
 
 function checkLowStock() {
@@ -480,15 +552,26 @@ function searchAddInventory(inputElem) {
     if(!val) { listDiv.style.display = 'none'; document.getElementById('empInvName').value = ''; return; }
 
     const inv = getInventory(); let matches = [];
+    // بارکۆدی تەواو (سکان یان نووسین) → ڕاستەوخۆ کاڵاکە هەڵبژێرە
+    const exact = findInvKey(inv, inputElem.value);
+    if (exact) {
+        inputElem.value = exact;
+        document.getElementById('empInvName').value = inv[exact].name;
+        inputElem.style.borderColor = 'var(--success)';
+        listDiv.style.display = 'none';
+        return;
+    }
+    inputElem.style.borderColor = 'var(--border-color)';
+    const nval = normCode(val);
     Object.keys(inv).forEach(code => {
-        if(code.toLowerCase().includes(val) || inv[code].name.toLowerCase().includes(val)) {
+        if((nval && code.toLowerCase().includes(nval)) || inv[code].name.toLowerCase().includes(val)) {
             matches.push({ code: code, name: inv[code].name, qty: inv[code].qty });
         }
     });
 
     if(matches.length > 0) {
         listDiv.style.display = 'block';
-        matches.forEach(m => {
+        matches.slice(0, 40).forEach(m => {
             const div = document.createElement('div');
             let qtyInd = m.qty !== undefined ? ` <small style="color:#999;">(${m.qty})</small>` : '';
             div.innerHTML = `<span>${escHtml(m.name)} - <span style="color:#888;">${escHtml(m.code)}</span>${qtyInd}</span>`;
@@ -504,9 +587,11 @@ function searchAddInventory(inputElem) {
 }
 
 function saveEmpInventoryQty() {
-    const code = document.getElementById('empInvCode').value.trim(); const qtyVal = document.getElementById('empInvQty').value.trim(); const qty = qtyVal === "" ? 0 : parseFloat(qtyVal);
-    if(!code) return alert("تکایە بارکۆد یان ناوی کاڵا لێبدە!"); if(qty <= 0) return alert("تکایە بڕی هاتووی دروست بنووسە!");
-    let inv = getInventory(); if(!inv[code]) return alert("ئەم کاڵایە لە کۆگادا نییە! تکایە بەڕێوەبەر ئاگادار بکەرەوە بۆ ناساندنی کاڵاکە.");
+    const rawCode = document.getElementById('empInvCode').value.trim(); const qtyVal = document.getElementById('empInvQty').value.trim(); const qty = qtyVal === "" ? 0 : parseFloat(qtyVal);
+    if(!rawCode) return alert("تکایە بارکۆد یان ناوی کاڵا لێبدە!"); if(!(qty > 0)) return alert("تکایە بڕی هاتووی دروست بنووسە!");
+    let inv = getInventory(); const code = findInvKey(inv, rawCode);
+    if(!code) return alert("ئەم کاڵایە لە کۆگادا نییە (" + normCode(rawCode) + ")! تکایە بەڕێوەبەر ئاگادار بکەرەوە بۆ ناساندنی کاڵاکە.");
+    document.getElementById('empInvCode').value = code;
     inv[code].qty = (inv[code].qty || 0) + qty; saveInventory(inv);
     document.getElementById('empInvCode').value = ''; document.getElementById('empInvName').value = ''; document.getElementById('empInvQty').value = ''; document.getElementById('empInvCode').style.borderColor = 'var(--border-color)';
     alert("بڕی کاڵاکە سەرکەوتوویانە خرایە سەر مەخزەن!");
@@ -520,8 +605,18 @@ function searchForOffer(inputElem) {
     if(!val) { listDiv.style.display = 'none'; return; }
 
     const inv = getInventory(); let matches = [];
+    // بارکۆدی تەواو → ڕاستەوخۆ دەچێتە لیستی ئۆفەر
+    const exact = findInvKey(inv, inputElem.value);
+    if (exact) {
+        addToOffers(exact);
+        inputElem.value = '';
+        listDiv.style.display = 'none';
+        if (window.showToast) showToast('«' + inv[exact].name + '» خرایە لیستی ئۆفەرەکان');
+        return;
+    }
+    const nval = normCode(val);
     Object.keys(inv).forEach(code => {
-        if(code.toLowerCase().includes(val) || inv[code].name.toLowerCase().includes(val)) {
+        if((nval && code.toLowerCase().includes(nval)) || inv[code].name.toLowerCase().includes(val)) {
             matches.push({ code: code, name: inv[code].name, sellPrice: inv[code].sellPrice, discount: inv[code].discount });
         }
     });
@@ -606,64 +701,94 @@ function renderOffersTable() {
     }
 }
 
+// پڕکردنەوەی خانەکانی دەستە (کارتۆن) لە فۆڕمی کۆگا
+function fillCartonFields(item) {
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+    set('invCartonCode', item && item.packCode ? item.packCode : '');
+    set('invPacksPerCarton', item && item.packRatio ? item.packRatio : 10);
+    set('invCartonBuy', item && item.packBuyPrice > 0 ? item.packBuyPrice.toLocaleString('en-US') : '');
+    set('invCartonSell', item && item.packSellPrice > 0 ? item.packSellPrice.toLocaleString('en-US') : '');
+}
+
 function autoFillInventory(val) {
-    const inv = getInventory(); const code = val.trim();
-    if(inv[code]) { 
-        document.getElementById('invName').value = inv[code].name; 
-        document.getElementById('invBuy').value = inv[code].buyPrice > 0 ? inv[code].buyPrice.toLocaleString('en-US') : ''; 
-        document.getElementById('invSell').value = inv[code].sellPrice > 0 ? inv[code].sellPrice.toLocaleString('en-US') : ''; 
-        document.getElementById('invQty').value = ''; 
-        document.getElementById('invCode').style.borderColor = 'var(--success)'; 
-    } else { 
-        document.getElementById('invName').value = ''; 
-        document.getElementById('invBuy').value = ''; 
-        document.getElementById('invSell').value = ''; 
+    const inv = getInventory(); const code = findInvKey(inv, val);
+    if(code) {
+        // ئەگەر بە ژمارەی کوردی یان شێوەیەکی تر نووسرابوو، کۆدە پاشەکەوتکراوەکە دادەنرێت (کاڵای دووبارە دروست نابێت)
+        if (document.getElementById('invCode').value !== code) document.getElementById('invCode').value = code;
+        document.getElementById('invName').value = inv[code].name;
+        document.getElementById('invBuy').value = inv[code].buyPrice > 0 ? inv[code].buyPrice.toLocaleString('en-US') : '';
+        document.getElementById('invSell').value = inv[code].sellPrice > 0 ? inv[code].sellPrice.toLocaleString('en-US') : '';
         document.getElementById('invQty').value = '';
-        document.getElementById('invCode').style.borderColor = 'var(--border-color)'; 
+        fillCartonFields(inv[code]);
+        document.getElementById('invCode').style.borderColor = 'var(--success)';
+    } else {
+        document.getElementById('invName').value = '';
+        document.getElementById('invBuy').value = '';
+        document.getElementById('invSell').value = '';
+        document.getElementById('invQty').value = '';
+        fillCartonFields(null);
+        document.getElementById('invCode').style.borderColor = 'var(--border-color)';
     }
 }
 
 function saveInventoryItem() {
-    const code = document.getElementById('invCode').value.trim(); 
-    const name = document.getElementById('invName').value.trim(); 
-    const buyPrice = unformat(document.getElementById('invBuy').value); 
-    const sellPrice = unformat(document.getElementById('invSell').value); 
-    const qtyVal = document.getElementById('invQty').value.trim(); 
-    const qty = qtyVal === "" ? undefined : parseFloat(qtyVal);
+    const rawCode = normCode(document.getElementById('invCode').value);
+    const name = document.getElementById('invName').value.trim();
+    const buyPrice = unformat(document.getElementById('invBuy').value);
+    const sellPrice = unformat(document.getElementById('invSell').value);
+    const qtyVal = document.getElementById('invQty').value.trim();
+    const qty = qtyVal === "" ? undefined : parseFloat(normCode(qtyVal));
 
-    if(!code && !name) return alert("تکایە کۆد یان ناوێک بنووسە!"); 
-    if(sellPrice <= 0) return alert("تکایە نرخی فرۆشتن بە دروستی بنووسە!");
-    
-    const finalCode = code || "كۆد_" + Date.now().toString().slice(-6); 
-    let inv = getInventory(); 
+    if(!name) return alert("تکایە ناوی کاڵا بنووسە!");
+    if(!(sellPrice > 0)) return alert("تکایە نرخی فرۆشتن بە دروستی بنووسە!");
+    if(qty !== undefined && isNaN(qty)) return alert("عەدەدەکە هەڵەیە!");
+
+    let inv = getInventory();
+    // ئەگەر هەمان بارکۆد بە شێوەیەکی تر پێشتر هەبوو، هەمان کاڵا نوێ دەکرێتەوە
+    const finalCode = (rawCode && findInvKey(inv, rawCode)) || rawCode || ("كۆد_" + Date.now().toString().slice(-6));
+
+    // بارکۆدی دەستە (کارتۆن)
+    const cartonRaw = normCode((document.getElementById('invCartonCode') || {}).value || '');
+    const ratioIn = parseInt(normCode((document.getElementById('invPacksPerCarton') || {}).value || ''), 10);
+    const cartonBuy = unformat((document.getElementById('invCartonBuy') || {}).value || '');
+    const cartonSell = unformat((document.getElementById('invCartonSell') || {}).value || '');
+    if (cartonRaw) {
+        if (codeKey(cartonRaw) === codeKey(finalCode)) return alert("کۆدی دەستە نابێت هەمان کۆدی پاکەت بێت!");
+        const usedAsCode = findInvKey(inv, cartonRaw);
+        const usedAsPack = findPackKey(inv, cartonRaw);
+        if ((usedAsCode && usedAsCode !== finalCode) || (usedAsPack && usedAsPack !== finalCode)) return alert("ئەم کۆدی دەستەیە پێشتر بۆ کاڵایەکی تر بەکارهاتووە: " + inv[usedAsCode || usedAsPack].name);
+    }
+    if (rawCode) {
+        const packOwner = findPackKey(inv, rawCode);
+        if (packOwner && packOwner !== finalCode) return alert("ئەم بارکۆدە کۆدی دەستەی کاڵای «" + inv[packOwner].name + "»ـە!");
+    }
+
     let newQty = qty;
-
     if (inv[finalCode] && inv[finalCode].qty !== undefined && qty !== undefined) newQty = inv[finalCode].qty + qty;
     // چاککراو: ئەگەر خانەی عەدەد بەتاڵ بوو، عەدەدی کۆن نەسڕێتەوە (پێشتر گۆڕینی نرخ عەدەدەکەی دەسڕییەوە)
     else if (inv[finalCode] && qty === undefined) newQty = inv[finalCode].qty;
-    
-    let currentDisc = inv[finalCode] ? (inv[finalCode].discount || 0) : 0;
-    let packCode = inv[finalCode] ? (inv[finalCode].packCode || '') : '';
-    let packRatio = inv[finalCode] ? (inv[finalCode].packRatio || 10) : 10;
-    let packSellPrice = inv[finalCode] ? (inv[finalCode].packSellPrice || 0) : 0;
-    
-    inv[finalCode] = { 
-        name: name, 
-        buyPrice: buyPrice, 
-        sellPrice: sellPrice, 
-        qty: newQty, 
-        discount: currentDisc,
-        packCode: packCode,
-        packRatio: packRatio,
-        packSellPrice: packSellPrice
-    }; 
+
+    const old = inv[finalCode] || {};
+    inv[finalCode] = Object.assign({}, old, {
+        name: name,
+        buyPrice: buyPrice,
+        sellPrice: sellPrice,
+        qty: newQty,
+        discount: old.discount || 0,
+        packCode: cartonRaw,
+        packRatio: ratioIn > 1 ? ratioIn : (old.packRatio || 10),
+        packSellPrice: cartonRaw ? (cartonSell > 0 ? cartonSell : (old.packSellPrice || 0)) : 0,
+        packBuyPrice: cartonRaw ? (cartonBuy > 0 ? cartonBuy : (old.packBuyPrice || 0)) : 0
+    });
+    if (newQty === undefined) delete inv[finalCode].qty;
     saveInventory(inv);
-    
-    document.getElementById('invCode').value = ''; 
-    document.getElementById('invName').value = ''; 
-    document.getElementById('invBuy').value = ''; 
-    document.getElementById('invSell').value = ''; 
-    document.getElementById('invQty').value = ''; 
+
+    document.getElementById('invCode').value = '';
+    document.getElementById('invName').value = '';
+    document.getElementById('invBuy').value = '';
+    document.getElementById('invSell').value = '';
+    document.getElementById('invQty').value = '';
+    fillCartonFields(null);
     document.getElementById('invCode').style.borderColor = 'var(--border-color)';
     
     alert("کاڵاکە بە سەرکەوتوویی ناسێنرا / نوێکرایەوە!");
@@ -692,8 +817,11 @@ function editInventoryItem(code) {
     if (item) { 
         document.getElementById('invCode').value = code; 
         document.getElementById('invName').value = item.name; 
-        document.getElementById('invBuy').value = item.buyPrice > 0 ? item.buyPrice.toLocaleString('en-US') : ''; 
-        document.getElementById('invSell').value = item.sellPrice.toLocaleString('en-US'); 
+        document.getElementById('invBuy').value = item.buyPrice > 0 ? item.buyPrice.toLocaleString('en-US') : '';
+        document.getElementById('invSell').value = item.sellPrice.toLocaleString('en-US');
+        document.getElementById('invQty').value = '';
+        fillCartonFields(item);
+        document.getElementById('invCode').style.borderColor = 'var(--success)';
         window.scrollTo({ top: 0, behavior: 'smooth' }); 
     }
 }
@@ -718,46 +846,55 @@ function searchInventory(inputElem, tableType) {
     const tableResp = inputElem.closest('.table-responsive'); if(tableResp) tableResp.style.overflowX = 'visible';
     if(!val) { listDiv.style.display = 'none'; calculateAllSales(); return; }
 
-    const inv = getInventory(); 
-    let exactMatchCode = null; 
-    let isPackMatch = false;
-    let matches = [];
+    const inv = getInventory();
+    const nval = normCode(val);
+    const packOf = item => {
+        const mult = item.packRatio || 10;
+        return { mult: mult, sell: item.packSellPrice || (item.sellPrice * mult), buy: item.packBuyPrice || ((item.buyPrice || 0) * mult) };
+    };
 
+    // ١. بارکۆدی پاکەت → ٢. بارکۆدی دەستە → ٣. ناوی تەواو
+    let exactMatchCode = findInvKey(inv, inputElem.value);
+    let isPackMatch = false;
+    let byCode = !!exactMatchCode;
+    if (!exactMatchCode) { const pk = findPackKey(inv, inputElem.value); if (pk) { exactMatchCode = pk; isPackMatch = true; byCode = true; } }
+    if (!exactMatchCode) exactMatchCode = Object.keys(inv).find(c => inv[c].name.toLowerCase() === val) || null;
+
+    let matches = [];
     Object.keys(inv).forEach(code => {
+        if (code === exactMatchCode) return;
         let item = inv[code];
-        if(code.toLowerCase() === val || item.name.toLowerCase() === val) {
-            exactMatchCode = code;
-            isPackMatch = false;
-        } else if(item.packCode && item.packCode.toLowerCase() === val) {
-            exactMatchCode = code;
-            isPackMatch = true;
-        } else {
-            if(code.toLowerCase().includes(val) || item.name.toLowerCase().includes(val)) {
-                matches.push({ code: code, name: item.name, sellPrice: item.sellPrice, buyPrice: item.buyPrice, qty: item.qty, discount: item.discount, isPack: false, multiplier: 1 });
-            }
-            if(item.packCode && item.packCode.toLowerCase().includes(val)) {
-                matches.push({ code: code, packCode: item.packCode, name: item.name + " (دەستە)", sellPrice: item.packSellPrice || (item.sellPrice * (item.packRatio || 10)), buyPrice: (item.buyPrice || 0) * (item.packRatio || 10), qty: Math.floor((item.qty || 0) / (item.packRatio || 10)), discount: 0, isPack: true, multiplier: item.packRatio || 10 });
-            }
+        if((nval && code.toLowerCase().includes(nval)) || item.name.toLowerCase().includes(val)) {
+            matches.push({ code: code, name: item.name, sellPrice: item.sellPrice, buyPrice: item.buyPrice, qty: item.qty, discount: item.discount, isPack: false, multiplier: 1 });
+        }
+        if(item.packCode && nval && item.packCode.toLowerCase().includes(nval)) {
+            const p = packOf(item);
+            matches.push({ code: code, packCode: item.packCode, name: item.name + " (دەستە)", sellPrice: p.sell, buyPrice: p.buy, qty: Math.floor((item.qty || 0) / p.mult), discount: 0, isPack: true, multiplier: p.mult });
         }
     });
 
     if(exactMatchCode) {
         let m = inv[exactMatchCode];
         if(isPackMatch) {
-            let mult = m.packRatio || 10;
-            let packSell = m.packSellPrice || (m.sellPrice * mult);
-            let packBuy = (m.buyPrice || 0) * mult;
-            previewMatch(inputElem, val, m.name, packSell, packBuy, 0, tableType, true, mult);
+            const p = packOf(m);
+            inputElem.value = m.packCode;
+            previewMatch(inputElem, m.packCode, m.name, p.sell, p.buy, 0, tableType, true, p.mult);
         } else {
+            if (byCode) inputElem.value = exactMatchCode; // هەمان شێوەی کۆدی پاشەکەوتکراو (بۆ کەمکردنەوەی عەدەد لە مەخزەن)
             previewMatch(inputElem, exactMatchCode, m.name, m.sellPrice, m.buyPrice, m.discount, tableType, false, 1);
         }
         listDiv.style.display = 'none';
-        if(document.activeElement === inputElem && inputElem.value.trim().toLowerCase() === val) {
+        // ئەگەر کۆدێکی درێژتر هەیە کە بەم کۆدە دەست پێدەکات (نموونە: 1 و 10)، چاوەڕێی Enter بکە
+        const typedKey = codeKey(inputElem.value);
+        const longerExists = byCode
+            ? Object.keys(inv).some(c => (c !== exactMatchCode && codeKey(c).startsWith(typedKey)) || (inv[c].packCode && codeKey(inv[c].packCode) !== typedKey && codeKey(inv[c].packCode).startsWith(typedKey)))
+            : Object.keys(inv).some(c => c !== exactMatchCode && inv[c].name.toLowerCase().startsWith(val));
+        if(document.activeElement === inputElem && !longerExists) {
             handleItemChange(inputElem);
         }
     } else if(matches.length > 0) {
         listDiv.style.display = 'block';
-        matches.forEach(m => {
+        matches.slice(0, 40).forEach(m => {
             const div = document.createElement('div'); 
             let qtyInd = m.qty !== undefined ? ` <small style="color:#999;">(${m.qty})</small>` : '';
             let priceHtml = `<span style="color:var(--success);">${m.sellPrice.toLocaleString()}</span>`;
@@ -801,8 +938,36 @@ function previewMatch(inputElem, code, name, sellPrice, buyPrice, discount, tabl
 function handleItemInputKey(event, inputElem) {
     if(event.key === 'Enter') {
         event.preventDefault(); const tableType = inputElem.closest('table').id.includes('Sales') ? 'sales' : 'compare';
-        if (inputElem.value.trim() !== '') finalizeRowAndAddNext(inputElem, tableType);
+        if (inputElem.value.trim() === '') return;
+        if (tableType === 'sales' && !inputElem.getAttribute('data-item-name')) {
+            // یەکەم پێشنیار هەڵبژێرە، ئەگەر نەبوو ئاگادار بکەرەوە کە کاڵاکە نییە
+            const first = inputElem.closest('td').querySelector('.item-autocomplete-list > div');
+            if (first) { first.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); return; }
+            notifyCodeNotFound(inputElem);
+            return;
+        }
+        finalizeRowAndAddNext(inputElem, tableType);
     }
+}
+
+// بارکۆدێک کە لە کۆگادا نییە: ئاگادارکردنەوەی ڕوون لەگەڵ کۆدەکە
+function notifyCodeNotFound(inputElem) {
+    const code = normCode(inputElem.value);
+    const html = `<div class="sa-line">ئەم کۆدە لە کۆگادا نەدۆزرایەوە:<br><span class="sa-num" dir="ltr">${escHtml(code)}</span></div>` +
+        `<div class="sa-hint">دڵنیابە کە کاڵاکە لە «بەڕێوەبردنی کۆگا» بە هەمان بارکۆد ناسێنراوە.</div>` +
+        `<button type="button" class="btn btn-add" style="width:100%; margin-top:10px;" onclick="defineScannedItem(${jsArg(code)})">➕ ناساندنی ئەم کاڵایە</button>`;
+    if (typeof showSaleAlert === 'function') showSaleAlert('warn', 'کاڵاکە نەدۆزرایەوە', html);
+    else alert('ئەم کۆدە لە کۆگادا نییە: ' + code);
+    inputElem.select();
+}
+function defineScannedItem(code) {
+    const m = document.getElementById('saleAlertModal'); if (m) m.classList.remove('show');
+    switchTab('tab-inventory');
+    const tab = document.getElementById('tab-inventory');
+    if (!tab || !tab.classList.contains('active')) return;
+    document.getElementById('invCode').value = code;
+    autoFillInventory(code);
+    setTimeout(() => document.getElementById('invName').focus(), 100);
 }
 
 function handleItemChange(inputElem) {
@@ -1376,9 +1541,10 @@ function showStatAutocomplete() {
 
     // ئەگەر بارکۆدی تەواو بوو (کۆدی کاڵا یان کۆدی دەستە)، یەکسەر کاڵاکە هەڵبژێرە
     const invB = getInventory();
-    const codeKey = Object.keys(invB).find(c => c.toLowerCase() === val || (invB[c].packCode && invB[c].packCode.toLowerCase() === val));
-    if (codeKey) {
-        document.getElementById('statSearchInput').value = invB[codeKey].name.trim();
+    const rawStat = document.getElementById('statSearchInput').value;
+    const statKey = findInvKey(invB, rawStat) || findPackKey(invB, rawStat);
+    if (statKey) {
+        document.getElementById('statSearchInput').value = invB[statKey].name.trim();
         list.style.display = 'none';
         calculateItemStats();
         return;
@@ -2504,9 +2670,11 @@ function searchExpiryItem(inputElem) {
     listDiv.innerHTML = '';
     if (!val) { listDiv.style.display = 'none'; return; }
     const inv = getInventory();
-    if (inv[raw]) document.getElementById('expItemName').value = inv[raw].name || '';
+    const exactKey = findInvKey(inv, raw);
+    if (exactKey) { inputElem.value = exactKey; document.getElementById('expItemName').value = inv[exactKey].name || ''; listDiv.style.display = 'none'; return; }
+    const nval = normCode(val);
     const matches = Object.keys(inv).filter(c =>
-        c.toLowerCase().includes(val) || (inv[c].name || '').toLowerCase().includes(val)
+        (nval && c.toLowerCase().includes(nval)) || (inv[c].name || '').toLowerCase().includes(val)
     ).slice(0, 30);
     if (!matches.length) { listDiv.style.display = 'none'; return; }
     matches.forEach(code => {
@@ -2684,14 +2852,15 @@ function salesRowInvKey(row, inv) {
     if (!input || !input.getAttribute('data-item-name')) return null;
     const v = input.value.trim();
     if (!v) return null;
-    if (inv[v]) return v;
-    const lv = v.toLowerCase();
-    return Object.keys(inv).find(k => k.toLowerCase() === lv || (inv[k].packCode || '').toLowerCase() === lv) || null;
+    const nm = cleanSaleName(input.getAttribute('data-item-name'));
+    return findInvKey(inv, v) || findPackKey(inv, v) || Object.keys(inv).find(k => inv[k].name === nm) || null;
 }
+
+function cleanSaleName(n) { return String(n || '').replace(' (گەڕاوە)', '').replace(' (دەستە)', '').replace(/\s*\([٠-٩0-9]+%\s*داشکاندن\)/, '').trim(); }
 
 function expiredRecordsFor(code, name) {
     return getExpiryList().filter(x => expiryDaysLeft(x.date) < 0 &&
-        ((x.code && x.code === code) || (!x.code && name && x.name === name)));
+        ((x.code && codeKey(x.code) === codeKey(code)) || (!x.code && name && x.name === name)));
 }
 
 let _stockAlertTimer = null;
@@ -2799,7 +2968,7 @@ function addExpiryRecord(code, name, qty, date, note) {
     window.saveInventoryItem = function () {
         const dEl = document.getElementById('invExpiry');
         const date = dEl ? dEl.value : '';
-        const code = document.getElementById('invCode').value.trim();
+        const code = findInvKey(getInventory(), document.getElementById('invCode').value) || normCode(document.getElementById('invCode').value);
         const name = document.getElementById('invName').value.trim();
         const qv = document.getElementById('invQty').value.trim();
         const before = Object.keys(getInventory());
@@ -2816,9 +2985,9 @@ function addExpiryRecord(code, name, qty, date, note) {
     window.saveEmpInventoryQty = function () {
         const dEl = document.getElementById('empInvExpiry');
         const date = dEl ? dEl.value : '';
-        const code = document.getElementById('empInvCode').value.trim();
-        const qv = document.getElementById('empInvQty').value.trim();
         const inv = getInventory();
+        const code = findInvKey(inv, document.getElementById('empInvCode').value) || normCode(document.getElementById('empInvCode').value);
+        const qv = document.getElementById('empInvQty').value.trim();
         const name = inv[code] ? inv[code].name : '';
         _saveQty.apply(this, arguments);
         const saved = document.getElementById('empInvQty').value === '' && qv !== '';
@@ -2954,12 +3123,12 @@ const FX = (function () {
 
     // لیستی پێشنیاری کاڵا (بۆ هەموو فۆڕمە نوێیەکان)
     function invSuggest(input, listId, onPick) {
-        const raw = input.value.trim(), val = raw.toLowerCase();
+        const raw = input.value.trim(), val = raw.toLowerCase(), nval = normCode(val);
         const list = $(listId);
         list.innerHTML = '';
         if (!val) { list.style.display = 'none'; return; }
         const inv = getInventory();
-        const codes = Object.keys(inv).filter(c => c.toLowerCase().includes(val) || (inv[c].name || '').toLowerCase().includes(val) || (inv[c].packCode || '').toLowerCase() === val).slice(0, 30);
+        const codes = Object.keys(inv).filter(c => (nval && c.toLowerCase().includes(nval)) || (inv[c].name || '').toLowerCase().includes(val) || (inv[c].packCode && codeKey(inv[c].packCode) === codeKey(raw))).slice(0, 30);
         if (!codes.length) { list.style.display = 'none'; return; }
         codes.forEach(code => {
             const it = inv[code];
@@ -2974,8 +3143,7 @@ const FX = (function () {
         const inv = getInventory();
         const v = String(raw || '').trim(), lv = v.toLowerCase();
         if (!v) return null;
-        if (inv[v]) return v;
-        return Object.keys(inv).find(k => k.toLowerCase() === lv || (inv[k].packCode || '').toLowerCase() === lv || (inv[k].name || '').toLowerCase() === lv) || null;
+        return findInvKey(inv, v) || findPackKey(inv, v) || Object.keys(inv).find(k => (inv[k].name || '').toLowerCase() === lv) || null;
     }
 
     /* ================================================================
@@ -3046,7 +3214,7 @@ const FX = (function () {
     (function hookInventoryForm() {
         const prevSave = window.saveInventoryItem;
         window.saveInventoryItem = function () {
-            const code = $('invCode').value.trim(), name = $('invName').value.trim();
+            const code = findInvKey(getInventory(), $('invCode').value) || normCode($('invCode').value), name = $('invName').value.trim();
             const minRaw = $('invMinQty').value.trim();
             const uBuy = parseUsd($('invUsdBuy').value), uSell = parseUsd($('invUsdSell').value);
             const qtyRaw = $('invQty').value.trim();
@@ -3075,7 +3243,7 @@ const FX = (function () {
         };
 
         const fill = code => {
-            const it = getInventory()[String(code).trim()];
+            const inv0 = getInventory(), it = inv0[findInvKey(inv0, code) || String(code).trim()];
             $('invMinQty').value = it && it.minQty ? it.minQty : '';
             $('invUsdBuy').value = it && it.usdBuy ? it.usdBuy : '';
             $('invUsdSell').value = it && it.usdSell ? it.usdSell : '';
@@ -3094,7 +3262,7 @@ const FX = (function () {
 
         const prevQty = window.saveEmpInventoryQty;
         window.saveEmpInventoryQty = function () {
-            const code = $('empInvCode').value.trim(), q = $('empInvQty').value.trim();
+            const code = findInvKey(getInventory(), $('empInvCode').value) || normCode($('empInvCode').value), q = $('empInvQty').value.trim();
             prevQty.apply(this, arguments);
             if (q && $('empInvQty').value === '') { const it = getInventory()[code]; if (it) logAct('stock', 'هاتووی کۆگا', `${it.name}: +${q} (ئێستا ${it.qty})`); }
         };
@@ -3549,8 +3717,9 @@ const FX = (function () {
         const c = findInvCode(v);
         if (c) purAdd(c);
         else {
-            const isCode = /^[\w-]+$/.test(v) && /\d/.test(v);
-            purRows.push({ code: isCode ? v : '', name: isCode ? '' : v, qty: 1, buy: 0, sell: 0, exp: '', isNew: true });
+            const nv = normCode(v);
+            const isCode = /^[\w-]+$/.test(nv) && /\d/.test(nv);
+            purRows.push({ code: isCode ? nv : '', name: isCode ? '' : v, qty: 1, buy: 0, sell: 0, exp: '', isNew: true });
             toast('کاڵایەکی نوێیە: ناو و نرخی فرۆشتنی بنووسە.');
         }
         input.value = '';
@@ -3566,7 +3735,8 @@ const FX = (function () {
     }
     function purSet(i, field, el) {
         const r = purRows[i]; if (!r) return;
-        if (field === 'qty') r.qty = parseFloat(el.value) || 0;
+        if (field === 'code') { r.code = normCode(el.value); return; }
+        if (field === 'qty') r.qty = parseFloat(normCode(el.value)) || 0;
         else if (field === 'buy' || field === 'sell') r[field] = unformat(el.value);
         else r[field] = el.value;
         purCalc();
@@ -3613,7 +3783,10 @@ const FX = (function () {
         purRows.forEach(r => {
             let code = r.code;
             if (r.isNew) {
-                code = code && !inv[code] ? code : (code || 'كۆد_' + Date.now().toString().slice(-6) + Math.floor(Math.random() * 90 + 10));
+                code = normCode(code);
+                const clash = code && (findInvKey(inv, code) || findPackKey(inv, code));
+                if (clash) code = ''; // ئەم کۆدە پێشتر هەیە → کۆدی نوێ دروست دەکرێت بۆ ئەوەی کاڵای کۆن نەسڕێتەوە
+                code = code || ('كۆد_' + Date.now().toString().slice(-6) + Math.floor(Math.random() * 90 + 10));
                 inv[code] = { name: r.name.trim(), buyPrice: r.buy, sellPrice: r.sell, qty: r.qty, discount: 0, packCode: '', packRatio: 10, packSellPrice: 0 };
                 logAct('stock', 'ناساندنی کاڵای نوێ', `${r.name} — لە وەسڵی کڕین`);
             } else {
@@ -3660,19 +3833,26 @@ const FX = (function () {
        ================================================================ */
     let stRows = load('fxStocktakeDraft', []);
     const stSave = () => localStorage.setItem('fxStocktakeDraft', JSON.stringify(stRows));
+    // سکانی دەستە (کارتۆن) هەموو پاکەتەکانی ناوی دەژمێرێت
+    function stStep(raw) {
+        const inv = getInventory();
+        if (findInvKey(inv, raw)) return 1;
+        const pk = findPackKey(inv, raw);
+        return pk ? (inv[pk].packRatio || 10) : 1;
+    }
     function stSearch(input, ev) {
-        if (ev && !ev.isTrusted) { const c = findInvCode(input.value); if (c) { stAdd(c, true); input.value = ''; return; } }
-        invSuggest(input, 'stItemList', code => { stAdd(code, false); input.value = ''; });
+        if (ev && !ev.isTrusted) { const c = findInvCode(input.value); if (c) { stAdd(c, stStep(input.value)); input.value = ''; return; } }
+        invSuggest(input, 'stItemList', code => { stAdd(code, 0); input.value = ''; });
     }
     function stAddTyped() {
         const input = $('stSearch'), c = findInvCode(input.value);
-        if (!c) return toast('ئەم کاڵایە لە کۆگادا نییە!', 'error');
-        stAdd(c, true); input.value = ''; $('stItemList').style.display = 'none';
+        if (!c) return toast('ئەم کاڵایە لە کۆگادا نییە: ' + normCode(input.value), 'error');
+        stAdd(c, stStep(input.value)); input.value = ''; $('stItemList').style.display = 'none';
     }
     function stAdd(code, increment) {
         let r = stRows.find(x => x.code === code);
-        if (!r) { r = { code: code, counted: increment ? 1 : '' }; stRows.unshift(r); }
-        else if (increment) r.counted = (parseFloat(r.counted) || 0) + 1;
+        if (!r) { r = { code: code, counted: increment ? increment : '' }; stRows.unshift(r); }
+        else if (increment) r.counted = (parseFloat(r.counted) || 0) + increment;
         stSave(); renderSt();
         setTimeout(() => { const el = document.querySelector(`#stBody input[data-code="${CSS.escape(code)}"]`); if (el && !increment) el.focus(); }, 30);
     }
